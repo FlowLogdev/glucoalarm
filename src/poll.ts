@@ -301,7 +301,12 @@ export async function pollPerson(person: PersonRow, env: Env, now: number): Prom
   let alertType: AlertType | null = null;
 
   if (isStale(now, lastReceivedAt, person.stale_minutes)) {
-    alertType = "signal_lost";
+    // One "no signal" message per outage, then quiet until Dexcom has data
+    // again (signal_restored below). Repeating it every 15 min spent Twilio
+    // credit telling caregivers what they already knew. Every alert during
+    // an outage is signal_lost, so the latest alert being one means this
+    // outage was already announced.
+    alertType = lastAlert?.type === "signal_lost" ? null : "signal_lost";
   } else if (readingActionable) {
     alertType = classifyAlert(person, value, lastAlert?.type ?? null);
     if (!alertType && lastAlert?.type === "signal_lost") {
