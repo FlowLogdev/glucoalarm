@@ -4,7 +4,8 @@ import { getReport, REPORT_PERIODS, type ReportPeriod } from "./reports";
 import { getA1CEstimates } from "./a1c";
 import { postSetupAssistant } from "./setup-assistant";
 import { getStatus, restartService } from "./status";
-import { canManageCustomers, customerProtectedReason, deleteCustomer, setCustomerStatus } from "./customer-admin";
+import { canManageCustomers, customerProtectedReason, deleteCustomer, setCustomerPlan, setCustomerStatus } from "./customer-admin";
+import { planFor } from "./lib/plans";
 import { postDoctorInvite, getDoctors, deleteDoctor } from "./doctors";
 import { getReportCsv } from "./csv";
 import { generateInsight, getCachedInsight } from "./insights";
@@ -21,7 +22,6 @@ import { clientIp, getAuditLog, getCronRuns, getCustomers, getErrorLog, getLastC
 import type { Env } from "./types";
 
 const TICKER_INTERVAL_OPTIONS = new Set([5, 8, 10, 15, 20, 30, 60]);
-const MAX_SUBSCRIBERS_FOR_NEW_CUSTOMERS = 2;
 const FELIPE_INTERNAL_CUSTOMER_ID = "felipe-internal";
 
 /** Super-admins (support@flowlog.dev, andreapastori2012@gmail.com) see everything; everyone else is scoped to their own customer_id. */
@@ -379,12 +379,17 @@ async function postSubscriber(env: Env, request: Request, admin: Admin): Promise
   }
 
   if (person.customer_id !== FELIPE_INTERNAL_CUSTOMER_ID) {
+    const customer = await env.DB
+      .prepare(`SELECT alert_plan FROM customers WHERE id = ?`)
+      .bind(person.customer_id)
+      .first<{ alert_plan: string }>();
+    const plan = planFor(customer?.alert_plan ?? "essential");
     const count = await env.DB
       .prepare(`SELECT COUNT(*) as n FROM phone_subscribers WHERE person_id = ?`)
       .bind(body.person_id)
       .first<{ n: number }>();
-    if ((count?.n ?? 0) >= MAX_SUBSCRIBERS_FOR_NEW_CUSTOMERS) {
-      return jsonResponse({ error: `a maximum of ${MAX_SUBSCRIBERS_FOR_NEW_CUSTOMERS} alert phone numbers is allowed` }, 400);
+    if ((count?.n ?? 0) >= plan.maxContacts) {
+      return jsonResponse({ error: `The ${plan.label} plan allows up to ${plan.maxContacts} alert phone numbers` }, 400);
     }
   }
 
@@ -742,9 +747,10 @@ async function route(request: Request, url: URL, env: Env, now: number, admin: A
       );
     }
 
-    const customerAction = /^\/api\/admin\/customers\/([^/]+)\/(status|delete)$/.exec(path);
+    const customerAction = /^\/api\/admin\/customers\/([^/]+)\/(status|delete|plan)$/.exec(path);
     if (method === "POST" && customerAction) {
       const customerId = decodeURIComponent(customerAction[1]);
+      if (customerAction[2] === "plan") return setCustomerPlan(env, a, customerId, request);
       return customerAction[2] === "status"
         ? setCustomerStatus(env, a, customerId, request)
         : deleteCustomer(env, a, customerId, request);

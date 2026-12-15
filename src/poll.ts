@@ -7,7 +7,8 @@ import { makeVoiceCall, callMessageFor, signalLostCallMessageFor } from "./lib/v
 import { normalizeCallLanguage } from "./lib/voice-i18n";
 import { isSubscriberActiveNow, type SubscriberSchedule } from "./lib/schedule";
 import { decrypt } from "./lib/crypto";
-import { updateMobileAlertEpisode } from "./mobile-alerts";
+import { sendPushToCustomer, updateMobileAlertEpisode } from "./mobile-alerts";
+import { planFor, shouldAnnounceHigh } from "./lib/plans";
 import { sendBackupLowAlert } from "./backup-alert";
 import { logError, recordCronRun, runOpsChecks } from "./ops";
 import type { Env } from "./types";
@@ -26,6 +27,37 @@ export interface PersonRow extends Person {
   last_glucose_ticker_at: number | null;
   ticker_interval_minutes: number;
   customer_id: string;
+  /** customers.alert_plan, joined in by pollAll/restartService; see src/lib/plans.ts. */
+  alert_plan?: string | null;
+}
+
+const HIGH_ALERT_TYPES = new Set<AlertType>(["warn_high", "critical_high"]);
+
+/**
+ * The last high announced in the current high episode, and whether that
+ * episode reached critical. An episode is everything since the last alert
+ * that wasn't a high (a recovery, a low, a lost signal).
+ */
+async function currentHighEpisode(
+  env: Env,
+  personId: string
+): Promise<{ last: { type: AlertType; value_mgdl: number; sent_at: number } | null; hadCritical: boolean }> {
+  const episodeStart = `COALESCE((SELECT MAX(sent_at) FROM alerts_log WHERE person_id = ?1 AND type NOT IN ('warn_high', 'critical_high', 'fast_drop_warning')), 0)`;
+  const last = await env.DB
+    .prepare(
+      `SELECT type, value_mgdl, sent_at FROM alerts_log WHERE person_id = ?1 AND type IN ('warn_high', 'critical_high') AND sent_at > ${episodeStart} ORDER BY sent_at DESC LIMIT 1`
+    )
+    .bind(personId)
+    .first<{ type: AlertType; value_mgdl: number; sent_at: number }>();
+  const critical = await env.DB
+    .prepare(`SELECT 1 FROM alerts_log WHERE person_id = ?1 AND type = 'critical_high' AND sent_at > ${episodeStart} LIMIT 1`)
+    .bind(personId)
+    .first();
+  return { last: last ?? null, hadCritical: !!critical };
+}
+
+function trendWords(trend: string | null): string {
+  return trend ? trend.replaceAll("_", " ") : "trend unknown";
 }
 
 // Re-authenticate a bit before Dexcom's ~24h session expiry rather than at it.
@@ -315,6 +347,7 @@ export async function pollPerson(person: PersonRow, env: Env, now: number): Prom
   }
 
   const tier = classifyTier(person, value);
+  const plan = planFor(person.alert_plan);
   const isLowTier = tier === "warn_low" || tier === "critical_low";
 
   // Native notifications are a separate acknowledgement workflow from
@@ -410,7 +443,21 @@ export async function pollPerson(person: PersonRow, env: Env, now: number): Prom
       const dueForTicker =
         !person.last_glucose_ticker_at ||
         now - person.last_glucose_ticker_at >= tickerIntervalSeconds - CRON_JITTER_GRACE_SECONDS;
-      if (dueForTicker) {
+      if (dueForTicker && plan.routineChannel === "push") {
+        // Free app push instead of a paid WhatsApp per contact per update.
+        await sendPushToCustomer(
+          env,
+          person.customer_id,
+          `📊 ${person.name}: ${value} mg/dL`,
+          `In range, ${trendWords(trend)}. Recorded ${time}.`,
+          { type: "glucose_update", personId: person.id },
+          { includeSuperAdmins: false }
+        );
+        await env.DB
+          .prepare(`UPDATE people SET last_glucose_ticker_at = ? WHERE id = ?`)
+          .bind(now, person.id)
+          .run();
+      } else if (dueForTicker) {
         const variables = tickerVariables(person.name, value, trend, time);
         let sentAnyone = false;
         for (const sub of subscribers.results) {
@@ -445,6 +492,51 @@ export async function pollPerson(person: PersonRow, env: Env, now: number): Prom
     .first<{ sent_at: number }>();
 
   if (isInCooldown(now, alertType, lastSameTypeAlert?.sent_at ?? null)) return;
+
+  // Plans that don't repeat highs over WhatsApp (src/lib/plans.ts): a high
+  // up to critical_high goes to app push; a critical high goes to WhatsApp
+  // only when it starts, climbs 30+, or every 30 min. Lows never come here.
+  if (plan.highs === "critical_only") {
+    const logAlert = () =>
+      env.DB
+        .prepare(`INSERT INTO alerts_log (person_id, type, value_mgdl, sent_at) VALUES (?, ?, ?, ?)`)
+        .bind(person.id, alertType, value, now)
+        .run();
+
+    if (HIGH_ALERT_TYPES.has(alertType)) {
+      const episode = await currentHighEpisode(env, person.id);
+      if (!shouldAnnounceHigh(alertType, value, episode.last, now, CRON_JITTER_GRACE_SECONDS)) return;
+      const critical = alertType === "critical_high";
+      await sendPushToCustomer(
+        env,
+        person.customer_id,
+        `${critical ? "🚨 HIGH" : "⚠️ High"}: ${person.name} ${value} mg/dL`,
+        `${trendWords(trend)}. Recorded ${time}.`,
+        { type: "high_glucose", personId: person.id },
+        { includeSuperAdmins: false }
+      );
+      if (!critical) {
+        await logAlert();
+        return;
+      }
+      // Critical: also WhatsApp below.
+    } else if (alertType === "recovered" && lastAlert && HIGH_ALERT_TYPES.has(lastAlert.type)) {
+      const episode = await currentHighEpisode(env, person.id);
+      await sendPushToCustomer(
+        env,
+        person.customer_id,
+        `✅ ${person.name} back in range: ${value} mg/dL`,
+        `Recorded ${time}.`,
+        { type: "glucose_update", personId: person.id },
+        { includeSuperAdmins: false }
+      );
+      // Close the loop on WhatsApp only if this episode was announced there.
+      if (!episode.hadCritical) {
+        await logAlert();
+        return;
+      }
+    }
+  }
 
   // The WhatsApp template reads "Current glucose reading is {{3}}", which a
   // lost signal can't honestly fill in. {{5}} still shows when data stopped.
@@ -487,7 +579,7 @@ export async function pollAll(env: Env): Promise<void> {
   // deleting the customer's data (they keep it if they resubscribe).
   const people = await env.DB
     .prepare(
-      `SELECT people.* FROM people JOIN customers ON customers.id = people.customer_id WHERE customers.subscription_status = 'active' AND customers.is_app_review_demo = 0`
+      `SELECT people.*, customers.alert_plan AS alert_plan FROM people JOIN customers ON customers.id = people.customer_id WHERE customers.subscription_status = 'active' AND customers.is_app_review_demo = 0`
     )
     .all<PersonRow>();
   for (const person of people.results) {

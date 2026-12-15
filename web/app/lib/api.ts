@@ -625,6 +625,14 @@ export interface OpsAuditEntry {
   ip: string | null;
 }
 
+export type AlertPlan = "essential" | "family" | "close_watch";
+
+export const ALERT_PLAN_LABELS: Record<AlertPlan, string> = {
+  essential: "Essential (2 phones)",
+  family: "Family (4 phones)",
+  close_watch: "Close watch (5 phones, WhatsApp updates)",
+};
+
 export interface OpsCustomer {
   id: string;
   display_name: string;
@@ -634,6 +642,7 @@ export interface OpsCustomer {
   stripe_subscription_status: string | null;
   revenuecat_subscription_status: string | null;
   is_app_review_demo: number;
+  alert_plan: AlertPlan;
   protected_reason: string | null;
   can_manage: boolean;
   emails: string | null;
@@ -662,6 +671,10 @@ export function getOpsCustomers(): Promise<OpsCustomer[]> {
 
 export function setOpsCustomerStatus(id: string, status: "active" | "inactive"): Promise<{ ok: boolean; billing_continues: boolean }> {
   return apiFetch(`/admin/customers/${encodeURIComponent(id)}/status`, { method: "POST", body: JSON.stringify({ status }) });
+}
+
+export function setOpsCustomerPlan(id: string, plan: AlertPlan): Promise<{ ok: boolean; plan: AlertPlan }> {
+  return apiFetch(`/admin/customers/${encodeURIComponent(id)}/plan`, { method: "POST", body: JSON.stringify({ plan }) });
 }
 
 export function deleteOpsCustomer(id: string, confirmName: string): Promise<{ ok: boolean }> {

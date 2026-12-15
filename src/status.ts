@@ -79,7 +79,10 @@ export async function getStatus(env: Env, personId: string, now: number): Promis
  * cron tick. Not a fake button -- both actions genuinely run.
  */
 export async function restartService(env: Env, personId: string, now: number, force = false): Promise<StatusResult | null> {
-  const person = await env.DB.prepare(`SELECT * FROM people WHERE id = ?`).bind(personId).first<PersonRow>();
+  const person = await env.DB
+    .prepare(`SELECT people.*, customers.alert_plan AS alert_plan FROM people LEFT JOIN customers ON customers.id = people.customer_id WHERE people.id = ?`)
+    .bind(personId)
+    .first<PersonRow>();
   if (!person) return null;
 
   // Keep poll.ts's Dexcom rate-limit backoff (dexcom_backoff_until)

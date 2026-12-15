@@ -1,6 +1,7 @@
 import type { Admin } from "./auth";
 import { clientIp, logAudit } from "./ops";
 import { isBillingActive } from "./subscription-status";
+import { isAlertPlan, PLANS } from "./lib/plans";
 import type { Env } from "./types";
 
 interface CustomerRow {
@@ -63,6 +64,31 @@ export async function setCustomerStatus(env: Env, admin: Admin, id: string, requ
     .run();
   await audit(env, request, admin, body.status === "active" ? "customer_activated" : "customer_deactivated", id, customer.display_name);
   return respond({ ok: true, status: body.status, billing_continues: body.status === "inactive" && paying });
+}
+
+/**
+ * Moves a customer to another alert plan (src/lib/plans.ts). Refuses a plan
+ * with fewer alert phones than they already have, so nobody is silently cut
+ * off: remove contacts first. Protected accounts (your own, App Review) can't
+ * be changed, which keeps Felipe on close_watch.
+ */
+export async function setCustomerPlan(env: Env, admin: Admin, id: string, request: Request): Promise<Response> {
+  const body = await request.json<{ plan?: string }>().catch(() => ({} as { plan?: string }));
+  if (!isAlertPlan(body.plan)) return respond({ error: `plan must be one of ${Object.keys(PLANS).join(", ")}` }, 400);
+  const customer = await loadManageableCustomer(env, admin, id);
+  if ("error" in customer) return respond({ error: customer.error }, customer.status);
+
+  const plan = PLANS[body.plan];
+  const phones = await env.DB
+    .prepare(`SELECT COUNT(*) AS n FROM phone_subscribers s JOIN people p ON p.id = s.person_id WHERE p.customer_id = ?`)
+    .bind(id)
+    .first<{ n: number }>();
+  if ((phones?.n ?? 0) > plan.maxContacts) {
+    return respond({ error: `${customer.display_name} has ${phones?.n} alert phones; ${plan.label} allows ${plan.maxContacts}. Remove some first.` }, 409);
+  }
+  await env.DB.prepare(`UPDATE customers SET alert_plan = ? WHERE id = ?`).bind(body.plan, id).run();
+  await audit(env, request, admin, "customer_plan_changed", id, `${customer.display_name} -> ${body.plan}`);
+  return respond({ ok: true, plan: body.plan });
 }
 
 /**

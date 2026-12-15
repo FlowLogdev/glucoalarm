@@ -69,21 +69,25 @@ export async function acknowledgeMobileAlert(env: Env, personId: string, adminId
 }
 
 /**
- * Sends one Expo push to every device of the person's customer's logins (and
- * super admins). Returns how many devices it was sent to; never throws.
+ * Sends one Expo push to every device of the person's customer's logins (and,
+ * unless excluded, super admins). Returns how many devices it was sent to; never throws.
  */
 export async function sendPushToCustomer(
   env: Env,
   customerId: string | null,
   title: string,
   body: string,
-  data: Record<string, string>
+  data: Record<string, string>,
+  options: { includeSuperAdmins?: boolean } = {}
 ): Promise<number> {
+  // Super admins see every customer's safety alerts; routine updates and
+  // highs for other customers would bury them, so callers can opt out.
+  const superAdmins = options.includeSuperAdmins ?? true;
   const recipients = await env.DB
     .prepare(
       `SELECT DISTINCT mobile_push_devices.expo_push_token
        FROM mobile_push_devices JOIN admins ON admins.id = mobile_push_devices.admin_id
-       WHERE admins.is_super_admin = 1 OR admins.customer_id = ?`
+       WHERE ${superAdmins ? "admins.is_super_admin = 1 OR " : ""}admins.customer_id = ?`
     )
     .bind(customerId)
     .all<{ expo_push_token: string }>();

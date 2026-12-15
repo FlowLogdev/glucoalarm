@@ -8,6 +8,9 @@ import {
   getOpsCustomers,
   getOpsMessages,
   setOpsCustomerStatus,
+  setOpsCustomerPlan,
+  ALERT_PLAN_LABELS,
+  type AlertPlan,
   type OpsAuditEntry,
   type OpsCronRun,
   type OpsCustomer,
@@ -135,6 +138,40 @@ function CustomerActions({ customer, onChanged }: { customer: OpsCustomer; onCha
   );
 }
 
+function PlanCell({ customer, onChanged }: { customer: OpsCustomer; onChanged: (message: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const label = ALERT_PLAN_LABELS[customer.alert_plan] ?? customer.alert_plan;
+  if (!customer.can_manage) return <span>{label}</span>;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      <select
+        value={customer.alert_plan}
+        disabled={busy}
+        aria-label={`Alert plan for ${customer.display_name}`}
+        onChange={async (e) => {
+          const plan = e.target.value as AlertPlan;
+          setBusy(true);
+          setError(null);
+          try {
+            await setOpsCustomerPlan(customer.id, plan);
+            onChanged(`${customer.display_name} is now on ${ALERT_PLAN_LABELS[plan]}.`);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : "Could not change plan");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {(Object.keys(ALERT_PLAN_LABELS) as AlertPlan[]).map((p) => (
+          <option key={p} value={p}>{ALERT_PLAN_LABELS[p]}</option>
+        ))}
+      </select>
+      {error && <span className="meta" style={{ fontSize: 11 }}>{error}</span>}
+    </div>
+  );
+}
+
 export function CustomersTab() {
   const [query, setQuery] = useState("");
   const [reload, setReload] = useState(0);
@@ -151,7 +188,7 @@ export function CustomersTab() {
       {error && <p className="meta">{error}</p>}
       {!data && !error && <p className="meta">Loading...</p>}
       {data && (
-        <Table head={["Customer", "Login emails", "Status", "People / phones", "Signed up", "Last login", "Actions"]}>
+        <Table head={["Customer", "Login emails", "Status", "Plan", "People / phones", "Signed up", "Last login", "Actions"]}>
           {rows.map((c: OpsCustomer) => (
             <tr key={c.id} style={{ borderTop: "1px solid var(--border)" }}>
               <td style={cell}>
@@ -166,6 +203,9 @@ export function CustomersTab() {
                 <div className="meta" style={{ fontSize: 11 }}>
                   Stripe: {c.stripe_subscription_status ?? "-"} · App Store: {c.revenuecat_subscription_status ?? "-"}
                 </div>
+              </td>
+              <td style={cell}>
+                <PlanCell customer={c} onChanged={(message) => { setNotice(message); setReload((n) => n + 1); }} />
               </td>
               <td style={cell}>
                 {c.people} / {c.phones}
