@@ -68,14 +68,17 @@ export async function acknowledgeMobileAlert(env: Env, personId: string, adminId
   return result.meta.changes > 0;
 }
 
-async function sendPushNotifications(
+/**
+ * Sends one Expo push to every device of the person's customer's logins (and
+ * super admins). Returns how many devices it was sent to; never throws.
+ */
+export async function sendPushToCustomer(
   env: Env,
   customerId: string | null,
-  personId: string,
-  personName: string,
-  value: number,
-  trend: string
-): Promise<void> {
+  title: string,
+  body: string,
+  data: Record<string, string>
+): Promise<number> {
   const recipients = await env.DB
     .prepare(
       `SELECT DISTINCT mobile_push_devices.expo_push_token
@@ -84,15 +87,15 @@ async function sendPushNotifications(
     )
     .bind(customerId)
     .all<{ expo_push_token: string }>();
-  if (recipients.results.length === 0) return;
+  if (recipients.results.length === 0) return 0;
 
   const messages = recipients.results.map(({ expo_push_token }) => ({
     to: expo_push_token,
     sound: "default",
     priority: "high",
-    title: "Glucose is falling",
-    body: `${personName} is ${value} mg/dL and ${trend.replaceAll("_", " ")}. Tap to review and acknowledge.`,
-    data: { type: "falling_glucose", personId },
+    title,
+    body,
+    data,
   }));
   try {
     const response = await fetch("https://exp.host/--/api/v2/push/send", {
@@ -100,10 +103,32 @@ async function sendPushNotifications(
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(messages),
     });
-    if (!response.ok) console.error(`Expo push delivery request failed: ${response.status}`);
+    if (!response.ok) {
+      console.error(`Expo push delivery request failed: ${response.status}`);
+      return 0;
+    }
   } catch (error) {
     console.error("Expo push delivery request failed:", error);
+    return 0;
   }
+  return messages.length;
+}
+
+async function sendPushNotifications(
+  env: Env,
+  customerId: string | null,
+  personId: string,
+  personName: string,
+  value: number,
+  trend: string
+): Promise<void> {
+  await sendPushToCustomer(
+    env,
+    customerId,
+    "Glucose is falling",
+    `${personName} is ${value} mg/dL and ${trend.replaceAll("_", " ")}. Tap to review and acknowledge.`,
+    { type: "falling_glucose", personId }
+  );
 }
 
 /**

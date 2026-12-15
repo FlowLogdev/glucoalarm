@@ -1,6 +1,7 @@
 import { pollAll } from "./poll";
 import { handleApi } from "./api";
 import { handleCallAck } from "./calls-webhook";
+import { handleTestCall } from "./test-call";
 import { handleStripeWebhook } from "./stripe-webhook";
 import { handleRevenueCatWebhook } from "./revenuecat-webhook";
 import { checkAndGenerateReports } from "./reports-generator";
@@ -53,6 +54,12 @@ export default {
     // reasoning: public, verified by Twilio's own request signature.
     if (request.method === "POST" && url0.pathname === "/api/twilio/status") {
       return handleTwilioStatus(request, env);
+    }
+
+    // Operator test call to one alert contact -- authenticated by
+    // OPS_TEST_CALL_KEY, see src/test-call.ts.
+    if (request.method === "POST" && url0.pathname === "/api/ops/test-call") {
+      return handleTestCall(request, env);
     }
 
     // External watchdog (GitHub Actions) -- authenticated by WATCHDOG_KEY,

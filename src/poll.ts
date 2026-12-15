@@ -8,6 +8,7 @@ import { normalizeCallLanguage } from "./lib/voice-i18n";
 import { isSubscriberActiveNow, type SubscriberSchedule } from "./lib/schedule";
 import { decrypt } from "./lib/crypto";
 import { updateMobileAlertEpisode } from "./mobile-alerts";
+import { sendBackupLowAlert } from "./backup-alert";
 import { logError, recordCronRun, runOpsChecks } from "./ops";
 import type { Env } from "./types";
 
@@ -58,7 +59,8 @@ function formatReadingTime(recordedAt: number, timezone: string | null): string 
 /**
  * Rings every call-enabled contact at once, and independently of the WhatsApp
  * cooldown, so a skipped message can never also skip a call. One contact's
- * failure doesn't affect the others.
+ * failure doesn't affect the others. Returns how many calls were attempted
+ * and how many Twilio accepted, so a total failure can trigger the backup.
  */
 async function placeLowCalls(
   person: PersonRow,
@@ -67,14 +69,15 @@ async function placeLowCalls(
   recordedAt: number,
   now: number,
   env: Env
-): Promise<void> {
+): Promise<{ attempted: number; placed: number }> {
   const callable = subscribers.filter((sub) => sub.call_on_low);
-  if (callable.length === 0) return;
+  if (callable.length === 0) return { attempted: 0, placed: 0 };
 
   const dueForRepeat =
     !person.last_low_call_at || now - person.last_low_call_at >= LOW_CALL_REPEAT_SECONDS - CRON_JITTER_GRACE_SECONDS;
   const dueForEscalation = classifyTier(person, value) === "critical_low" && !person.low_call_critical_escalated;
-  if (!dueForRepeat && !dueForEscalation) return;
+  if (!dueForRepeat && !dueForEscalation) return { attempted: 0, placed: 0 };
+  let placed = 0;
 
   const ackLevel = classifyTier(person, value) === "critical_low" ? "critical" : "warn";
   const actionUrl = `${env.PUBLIC_WORKER_URL}/api/calls/ack?person_id=${encodeURIComponent(person.id)}&ack_level=${ackLevel}`;
@@ -85,6 +88,7 @@ async function placeLowCalls(
       const callMessage = callMessageFor(person.name, value, time, language);
       try {
         await makeVoiceCall(sub.phone_number, callMessage, actionUrl, env, language);
+        placed++;
       } catch (err) {
         console.error(`makeVoiceCall failed for ${person.id} -> ${sub.phone_number}:`, err);
         await logError(env, "voice", person.id, err);
@@ -98,6 +102,7 @@ async function placeLowCalls(
     )
     .bind(now, dueForEscalation ? 1 : 0, person.id)
     .run();
+  return { attempted: callable.length, placed };
 }
 
 /**
@@ -355,7 +360,10 @@ export async function pollPerson(person: PersonRow, env: Env, now: number): Prom
     current ??
     recentLows.pop();
   if (callReading && !isLowCallSilenced(lowCallAcknowledged, classifyTier(person, callReading.value))) {
-    await placeLowCalls(person, subscribers.results, callReading.value, callReading.timestamp, now, env);
+    const calls = await placeLowCalls(person, subscribers.results, callReading.value, callReading.timestamp, now, env);
+    if (calls.attempted > 0 && calls.placed === 0) {
+      await sendBackupLowAlert(env, person, callReading.value, formatReadingTime(callReading.timestamp, person.timezone), now);
+    }
   }
 
   if (alertType === "signal_lost" && lastAlert?.type !== "signal_lost" && isLowTier) {
@@ -439,16 +447,24 @@ export async function pollPerson(person: PersonRow, env: Env, now: number): Prom
     ? alertVariables(alertType, person.name, null, null, person.stale_minutes, time)
     : alertVariables(alertType, person.name, value, trend, person.stale_minutes, time);
 
+  let alertsAttempted = 0;
+  let alertsSent = 0;
   for (const sub of subscribers.results) {
     if (!sub.whatsapp_enabled) continue;
+    alertsAttempted++;
     try {
       await sendWhatsApp(sub.phone_number, variables, env);
+      alertsSent++;
     } catch (err) {
       // Don't let one bad number block the rest, or skip alerts_log below
       // and cause a resend storm next cron run.
       console.error(`sendWhatsApp failed for ${person.id} -> ${sub.phone_number}:`, err);
       await logError(env, "whatsapp", person.id, err);
     }
+  }
+
+  if ((alertType === "warn_low" || alertType === "critical_low") && alertsAttempted > 0 && alertsSent === 0) {
+    await sendBackupLowAlert(env, person, value, time, now);
   }
 
   await env.DB

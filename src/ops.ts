@@ -181,12 +181,12 @@ export async function scanHealth(env: Env, now: number): Promise<PersonHealth[]>
   return results;
 }
 
-async function getOpsState(env: Env, key: string): Promise<string | null> {
+export async function getOpsState(env: Env, key: string): Promise<string | null> {
   const row = await env.DB.prepare(`SELECT value FROM ops_state WHERE key = ?`).bind(key).first<{ value: string | null }>();
   return row?.value ?? null;
 }
 
-async function setOpsState(env: Env, key: string, value: string, now: number): Promise<void> {
+export async function setOpsState(env: Env, key: string, value: string, now: number): Promise<void> {
   await env.DB
     .prepare(`INSERT INTO ops_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
     .bind(key, value, now)

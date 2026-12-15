@@ -26,5 +26,6 @@ export interface Env {
   REVENUECAT_WEBHOOK_AUTHORIZATION: string; // exact Authorization value configured in RevenueCat's webhook integration
   WATCHDOG_KEY?: string; // set via `wrangler secret put`, shared with the GitHub Actions watchdog (X-Watchdog-Key)
   CUSTOMER_ADMIN_EMAIL?: string; // the one login allowed to deactivate or delete customers (src/customer-admin.ts)
+  OPS_TEST_CALL_KEY?: string; // secret for POST /api/ops/test-call (src/test-call.ts)
   OPS_ALERT_PHONE?: string; // E.164 operator number paged by src/ops.ts when a customer's monitoring goes down
 }

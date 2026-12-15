@@ -33,12 +33,13 @@ export async function updateMessageStatus(
   sid: string,
   status: string,
   errorCode: string | null,
-  errorMessage: string | null
+  errorMessage: string | null,
+  call: { duration: number | null; answeredBy: string | null } = { duration: null, answeredBy: null }
 ): Promise<void> {
   await env.DB
     .prepare(
-      `UPDATE message_log SET status = ?, error_code = COALESCE(?, error_code), error_message = COALESCE(?, error_message), updated_at = ? WHERE twilio_sid = ?`
+      `UPDATE message_log SET status = ?, error_code = COALESCE(?, error_code), error_message = COALESCE(?, error_message), call_duration = COALESCE(?, call_duration), answered_by = COALESCE(?, answered_by), updated_at = ? WHERE twilio_sid = ?`
     )
-    .bind(status, errorCode, errorMessage, Math.floor(Date.now() / 1000), sid)
+    .bind(status, errorCode, errorMessage, call.duration, call.answeredBy, Math.floor(Date.now() / 1000), sid)
     .run();
 }

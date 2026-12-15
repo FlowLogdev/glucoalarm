@@ -13,7 +13,15 @@ export function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
-const CALL_RING_TIMEOUT_SECONDS = 20;
+// 20s rang out before many phones' voicemail or before anyone could reach the
+// phone (2026-12-13); 40s gives a person time to answer.
+const CALL_RING_TIMEOUT_SECONDS = 40;
+
+// Twilio answering-machine detection: the status callback then carries
+// AnsweredBy (human / machine_* / fax / unknown), so a call picked up by
+// voicemail or call screening isn't mistaken for a person hearing it. Capped
+// short so a person who answers silently waits at most this long for the message.
+const MACHINE_DETECTION_TIMEOUT_SECONDS = 8;
 
 /**
  * Places a real phone call reading the alert aloud via Twilio's Voice API,
@@ -33,13 +41,14 @@ export async function makeVoiceCall(
   actionUrl: string | null,
   env: Env,
   language: CallLanguage = "en",
-): Promise<void> {
+  kindOverride?: string,
+): Promise<string | null> {
   if (env.MESSAGE_MODE !== "whatsapp") {
     console.log(`[Voice call stub] to=${to} message=${message} actionUrl=${actionUrl} language=${language}`);
-    return;
+    return null;
   }
 
-  const kind = actionUrl ? "low glucose call" : "signal lost call";
+  const kind = kindOverride ?? (actionUrl ? "low glucose call" : "signal lost call");
   const say = sayTag(actionUrl ? `${message} ${ACK_PROMPT[language]}` : message, language);
   const firstPlay = actionUrl
     ? `<Gather numDigits="1" timeout="10" action="${escapeXml(`${actionUrl}${actionUrl.includes("?") ? "&" : "?"}call_language=${language}`)}" method="POST">${say}</Gather>`
@@ -63,6 +72,8 @@ export async function makeVoiceCall(
       From: env.TWILIO_VOICE_FROM,
       Twiml: twiml,
       Timeout: String(CALL_RING_TIMEOUT_SECONDS),
+      MachineDetection: "Enable",
+      MachineDetectionTimeout: String(MACHINE_DETECTION_TIMEOUT_SECONDS),
       StatusCallback: statusCallbackUrl(env),
     }),
   });
@@ -74,6 +85,7 @@ export async function makeVoiceCall(
   }
   const call = await res.json<{ sid: string; status: string }>();
   await recordMessage(env, { channel: "voice", to, kind, sid: call.sid, status: call.status });
+  return call.sid;
 }
 
 const ACK_PROMPT: Record<CallLanguage, string> = {
